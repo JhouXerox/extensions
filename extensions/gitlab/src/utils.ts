@@ -288,6 +288,7 @@ export function formatDurationHuman(totalSeconds: number): string {
 
 export interface Preferences {
   instance: string;
+  gitlab14Compatibility?: boolean;
   token?: string;
   oauthClientId?: string;
   artifactDownloadDirectory?: string;

@@ -1,8 +1,9 @@
 import { gql } from "@apollo/client";
 import { getGitLabGQL, gitlab } from "../common";
 import { Group, Label, MergeRequest, Project, User } from "../gitlabapi";
-import { getIdFromGqlId, projectFullPathFromWebUrl } from "../utils";
+import { getIdFromGqlId, getPreferences, projectFullPathFromWebUrl } from "../utils";
 import { MRScope, MRState } from "./mr";
+import { gitLab14MergeRequestQuery } from "./mr_legacy";
 import { MROrderBy, MRSearchOrderBy } from "./mr_sort";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -353,6 +354,7 @@ type MRListSource =
 interface GqlUserNode {
   id: string;
   name: string;
+  username?: string;
   avatarUrl?: string | null;
   webUrl?: string | null;
 }
@@ -384,7 +386,7 @@ interface GqlMRListNode {
   resolvedDiscussionsCount?: number | null;
   resolvableDiscussionsCount?: number | null;
   description?: string | null;
-  project?: { webUrl: string; fullPath?: string | null } | null;
+  project?: { webUrl: string; fullPath?: string | null; archived?: boolean } | null;
   author?: GqlUserNode | null;
   assignees?: { nodes: GqlUserNode[] };
   reviewers?: { nodes: GqlUserNode[] };
@@ -753,6 +755,7 @@ function connectionFromResponse(source: MRListSource, data: any): GqlMRConnectio
 async function queryMergeRequestConnection(
   source: MRListSource,
   variables: MRListGqlFilters & { first: number; after?: string },
+  legacy: boolean,
 ): Promise<GqlMRConnection> {
   const client = getGitLabGQL().client;
   let query;
@@ -804,12 +807,59 @@ async function queryMergeRequestConnection(
     gqlVariables.fullPath = source.fullPath;
   }
 
-  const response = await client.query({ query, variables: gqlVariables });
-  const connection = connectionFromResponse(source, response.data);
-  if (!connection) {
-    throw new Error("Could not load merge requests");
+  const groupQuery = source.kind === "group";
+  const { search, in: searchFields, includeArchived, not, sort } = variables;
+  const searchText = search?.trim().toLowerCase();
+  const reviewer = groupQuery ? variables.reviewerUsername : undefined;
+  if (legacy) {
+    query = gitLab14MergeRequestQuery(query, groupQuery);
+    if (not) {
+      const legacyNot = { labels: not.labelName, milestoneTitle: not.milestoneTitle };
+      gqlVariables.not = Object.values(legacyNot).some((value) => value !== undefined) ? legacyNot : undefined;
+    }
+    if (sort === "POPULARITY_DESC") {
+      gqlVariables.sort = undefined;
+    }
+    for (const name of ["search", "in", "includeArchived", "assigneeUsernames"]) {
+      delete gqlVariables[name];
+    }
+    if (groupQuery) {
+      delete gqlVariables.reviewerUsername;
+    }
   }
-  return connection;
+
+  while (true) {
+    const response = await client.query({ query, variables: gqlVariables });
+    const connection = connectionFromResponse(source, response.data);
+    if (!connection) {
+      throw new Error("Could not load merge requests");
+    }
+    if (!legacy) {
+      return connection;
+    }
+
+    // Raycast needs a visible row to trigger the next page.
+    const nodes = connection.nodes.filter((node) => {
+      const matchesSearch =
+        !searchText ||
+        (searchFields ?? ["TITLE"]).some((field) =>
+          (field === "DESCRIPTION" ? (node.description ?? "") : node.title).toLowerCase().includes(searchText),
+        );
+      return (
+        matchesSearch &&
+        (includeArchived !== false || node.project?.archived !== true) &&
+        (!reviewer || node.reviewers?.nodes.some((user) => user.username === reviewer))
+      );
+    });
+    const { endCursor, hasNextPage } = connection.pageInfo;
+    if (!hasNextPage || !endCursor || endCursor === gqlVariables.after) {
+      return { nodes, pageInfo: { ...connection.pageInfo, hasNextPage: false } };
+    }
+    if (nodes.length > 0) {
+      return { nodes, pageInfo: connection.pageInfo };
+    }
+    gqlVariables.after = endCursor;
+  }
 }
 
 let cachedUsername: string | undefined;
@@ -837,6 +887,7 @@ export async function fetchMergeRequestsGqlPage(options: {
 }): Promise<{ mergeRequests: MergeRequest[]; hasMore: boolean }> {
   const { cacheKey, page, params, project, group } = options;
   const scope = (params.scope as MRScope | undefined) ?? MRScope.all;
+  const legacy = getPreferences().gitlab14Compatibility === true;
   if (!project && !group && scope === MRScope.all) {
     return { mergeRequests: [], hasMore: false };
   }
@@ -858,11 +909,11 @@ export async function fetchMergeRequestsGqlPage(options: {
   if (page > 0 && cursors.length < page) {
     for (let index = cursors.length; index < page; index += 1) {
       const after = index === 0 ? undefined : cursors[index - 1];
-      const connection = await queryMergeRequestConnection(source, {
-        ...filters,
-        first: MR_LIST_PAGE_SIZE,
-        after,
-      });
+      const connection = await queryMergeRequestConnection(
+        source,
+        { ...filters, first: MR_LIST_PAGE_SIZE, after },
+        legacy,
+      );
       cursors[index] = connection.pageInfo.endCursor ?? "";
       if (!connection.pageInfo.hasNextPage) {
         return { mergeRequests: [], hasMore: false };
@@ -871,11 +922,7 @@ export async function fetchMergeRequestsGqlPage(options: {
   }
 
   const after = page > 0 ? cursors[page - 1] : undefined;
-  const connection = await queryMergeRequestConnection(source, {
-    ...filters,
-    first: MR_LIST_PAGE_SIZE,
-    after,
-  });
+  const connection = await queryMergeRequestConnection(source, { ...filters, first: MR_LIST_PAGE_SIZE, after }, legacy);
   cursors[page] = connection.pageInfo.endCursor ?? "";
 
   return {
@@ -915,7 +962,9 @@ export async function fetchMergeRequestsGqlList(options: {
 
 export async function fetchMergeRequestGqlByProjectIid(project: Project, iid: number): Promise<MergeRequest> {
   const response = await getGitLabGQL().client.query({
-    query: PROJECT_MERGE_REQUEST_BY_IID,
+    query: getPreferences().gitlab14Compatibility
+      ? gitLab14MergeRequestQuery(PROJECT_MERGE_REQUEST_BY_IID)
+      : PROJECT_MERGE_REQUEST_BY_IID,
     variables: { fullPath: project.fullPath, iid: `${iid}` },
   });
   const node = response.data?.project?.mergeRequest as GqlMRListNode | undefined;

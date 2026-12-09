@@ -365,6 +365,15 @@
    "placeholder": "URL of your GitLab instance e.g. https://gitlab.com"
   },
   {
+   "name": "gitlab14Compatibility",
+   "type": "checkbox",
+   "required": false,
+   "title": "Merge Request Compatibility",
+   "label": "Use GitLab 14.10 merge request queries",
+   "description": "Use this option for self-managed GitLab 14.10 servers.",
+   "default": false
+  },
+  {
    "name": "token",
    "type": "password",
    "required": false,

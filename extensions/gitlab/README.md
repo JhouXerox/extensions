@@ -56,6 +56,10 @@ Raycast extension to create, search and modify issues, manage merge requests, pr
 
 and many more
 
+## GitLab 14.10 compatibility
+
+For a self-managed GitLab 14.10 instance, enable **Use GitLab 14.10 merge request queries** in the extension preferences. This setting covers the merge request lists, Merge Requests Menu Bar, and merge request search. Title search filters the paginated results in Raycast. Popularity sorting falls back to the server default. Discussion counts and the discussion action that depends on those counts are unavailable in this mode.
+
 ## Authentication
 
 The extension supports two authentication methods. Which one it uses depends on which credential you fill in, with the Personal Access Token taking precedence when both are set:
